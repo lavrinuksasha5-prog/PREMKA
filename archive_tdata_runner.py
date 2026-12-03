@@ -1,6 +1,6 @@
 import json
 import zipfile
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -48,7 +48,7 @@ def unpack_and_collect_tdata(
     archive_path: Path,
     extract_root: Path = Path("./unpacked_tdata"),
 ) -> list[tuple[str, str]]:
-    """Распаковывает .zip с tdata в отдельную папку и собирает (путь_к_tdata, метка)."""
+    """Распаковывает .zip с tdata и возвращает список (путь_к_tdata, метка)."""
     target_dir = extract_root / archive_path.stem
     target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -74,9 +74,9 @@ def unpack_and_collect_tdata(
             unique_dirs.append(d)
 
     if not unique_dirs:
-        top_items = [p for p in sorted(target_dir.iterdir()) if p.is_dir()]
-        for item in top_items:
-            unique_dirs.append(item)
+        for item in sorted(target_dir.iterdir()):
+            if item.is_dir():
+                unique_dirs.append(item)
 
     result: list[tuple[str, str]] = []
     for idx, d in enumerate(unique_dirs, start=1):
@@ -110,7 +110,6 @@ def build_tdata_tasks(
             if card_idx < len(card_aliases)
             else f"card_{card_idx + 1:02d}"
         )
-        fp_dict = asdict(isolated_fps[idx])
         tasks.append(
             TdataAccountItem(
                 acc_id=f"{archive_name}_tdata_{idx + 1:03d}",
@@ -120,7 +119,7 @@ def build_tdata_tasks(
                 proxy_raw=proxy_for_archive.strip(),
                 proxy_url=proxy_url,
                 card_alias=card_alias,
-                fingerprint=fp_dict,
+                fingerprint=asdict(isolated_fps[idx]),
             )
         )
     return tasks
