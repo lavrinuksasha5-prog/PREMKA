@@ -3,6 +3,7 @@ import io
 import math
 import os
 import random
+import re
 import uuid
 import zipfile
 from dataclasses import dataclass, field
@@ -65,7 +66,9 @@ class PendingProxyJob:
 @dataclass
 class CardSlotInfo:
     card_alias: str
-    card_hint: str = ""
+    card_mask: str = ""
+    exp_date: str = ""
+    cvv_len: int = 0
     used_count: int = 0
 
 
@@ -86,13 +89,45 @@ pending_proxy_jobs: dict[int, PendingProxyJob] = {}
 active_sessions: dict[str, ActiveTdataSession] = {}
 card_input_waiting_chat: dict[int, str] = {}
 
+CARD_RE = re.compile(
+    r"^\s*(\d[\d\s\-]{11,22}\d)\s+(\d{1,2})\s*/\s*(\d{2,4})\s+(\d{3,4})\s*$"
+)
 
-def mask_card_value(raw_card: str) -> str:
-    compact = " ".join(raw_card.split())
-    digits = "".join(ch for ch in compact if ch.isdigit())
-    if len(digits) >= 4:
-        return f"•••• {digits[-4:]}"
-    return compact[:24] if len(compact) > 24 else compact
+
+def parse_card_line(raw_text: str) -> tuple[str, str, int]:
+    """
+    Парсит формат: Номер число/месяц свв (например: 4874070032453753 08/29 123).
+    Возвращает: (маска_номера, MM/YY, длина_CVV).
+    """
+    m = CARD_RE.match(raw_text.strip())
+    if not m:
+        raise ValueError("Формат: Номер MM/YY CVV (например: 4874070032453753 08/29 123)")
+
+    digits = re.sub(r"\D", "", m.group(1))
+    if len(digits) < 13 or len(digits) > 19:
+        raise ValueError("Номер карты должен содержать от 13 до 19 цифр")
+
+    part1 = int(m.group(2))
+    part2_raw = m.group(3)
+    part2 = int(part2_raw)
+
+    # Поддерживаем и MM/YY, и DD/MM/YY если ввели 04/12/29
+    if 1 <= part1 <= 12:
+        month = part1
+        year_2d = part2_raw[-2:].zfill(2)
+    elif 1 <= part1 <= 31 and 1 <= part2 <= 12:
+        month = part2
+        year_2d = part2_raw[-2:].zfill(2)
+    else:
+        raise ValueError("Неверная дата срока действия карты")
+
+    cvv = m.group(4)
+    if len(cvv) not in (3, 4):
+        raise ValueError("CVV должен состоять из 3 или 4 цифр")
+
+    mask = f"•••• {digits[-4:]}"
+    exp_str = f"{month:02d}/{year_2d}"
+    return mask, exp_str, len(cvv)
 
 
 # =====================================================================
@@ -626,8 +661,11 @@ def format_tdata_card(session: ActiveTdataSession, extra_line: str = "") -> str:
     task = session.tasks[session.current_idx]
     slot = session.card_slots.get(task.card_alias)
     card_state_str = f"<code>{task.card_alias}</code>"
-    if slot and slot.card_hint:
-        card_state_str += f" ({slot.card_hint}, {slot.used_count}/{ACCOUNTS_PER_CARD})"
+    if slot and slot.card_mask:
+        card_state_str += (
+            f" ({slot.card_mask} | {slot.exp_date} | CVV:{slot.cvv_len}зн., "
+            f"{slot.used_count}/{ACCOUNTS_PER_CARD})"
+        )
     else:
         card_state_str += f" (не задана, слот 0/{ACCOUNTS_PER_CARD})"
 
@@ -950,7 +988,7 @@ async def on_text(message: Message):
         return
 
     if chat_id in card_input_waiting_chat:
-        job_id = card_input_waiting_chat.pop(chat_id)
+        job_id = card_input_waiting_chat[chat_id]
         try:
             await message.delete()
         except Exception:
@@ -958,12 +996,33 @@ async def on_text(message: Message):
 
         session = active_sessions.get(job_id)
         if not session or session.current_idx >= len(session.tasks):
+            card_input_waiting_chat.pop(chat_id, None)
             return
 
-        session.awaiting_card_input = False
         task = session.tasks[session.current_idx]
         slot = session.card_slots.setdefault(task.card_alias, CardSlotInfo(card_alias=task.card_alias))
-        slot.card_hint = mask_card_value(raw_text)
+
+        try:
+            mask, exp_str, cvv_len = parse_card_line(raw_text)
+        except ValueError as err:
+            await edit_session_msg(
+                session,
+                format_tdata_card(
+                    session,
+                    extra_line=(
+                        f"❌ <b>{err}</b>\n"
+                        f"Отправь в формате: <code>4874070032453753 08/29 123</code>"
+                    ),
+                ),
+                with_buttons=True,
+            )
+            return
+
+        card_input_waiting_chat.pop(chat_id, None)
+        session.awaiting_card_input = False
+        slot.card_mask = mask
+        slot.exp_date = exp_str
+        slot.cvv_len = cvv_len
         task.status = "waiting_card_or_push"
         task.last_error = ""
         save_tdata_state(session.tasks, session.archive_name)
@@ -973,7 +1032,7 @@ async def on_text(message: Message):
             format_tdata_card(
                 session,
                 extra_line=(
-                    f"💳 Карта привязана к слоту <code>{task.card_alias}</code> ({slot.card_hint}). "
+                    f"💳 Карта <code>{task.card_alias}</code> ({mask} | {exp_str}) привязана на {ACCOUNTS_PER_CARD} акка. "
                     f"Подтверди пуш в банке и жми <b>🔄 Куплена / Далее</b>."
                 ),
             ),
@@ -1034,17 +1093,17 @@ async def cb_tdata_action(callback: CallbackQuery):
         return
 
     if action == "buy":
-        if not slot.card_hint:
+        if not slot.card_mask or slot.used_count >= ACCOUNTS_PER_CARD:
             session.awaiting_card_input = True
             card_input_waiting_chat[session.chat_id] = job_id
-            await callback.answer("Отправь данные карты для слота")
+            await callback.answer("Введи карту: Номер MM/YY CVV")
             await edit_session_msg(
                 session,
                 format_tdata_card(
                     session,
                     extra_line=(
-                        f"⌨️ Отправь реквизиты для <code>{task.card_alias}</code> одним сообщением "
-                        f"(бот удалит сообщение с картой и оставит маску на {ACCOUNTS_PER_CARD} акка)."
+                        f"⌨️ Отправь данные для <code>{task.card_alias}</code> в формате "
+                        f"<code>Номер MM/YY CVV</code> (сообщение удалится автоматически)."
                     ),
                 ),
                 with_buttons=True,
@@ -1060,8 +1119,8 @@ async def cb_tdata_action(callback: CallbackQuery):
             format_tdata_card(
                 session,
                 extra_line=(
-                    f"📲 Оплата запущена по <code>{task.card_alias}</code> ({slot.card_hint}). "
-                    f"Прими пуш в банке и нажми <b>🔄 Куплена / Далее</b>."
+                    f"📲 Оплата по <code>{task.card_alias}</code> ({slot.card_mask} | {slot.exp_date}). "
+                    f"Подтверди пуш в банке и жми <b>🔄 Куплена / Далее</b>."
                 ),
             ),
             with_buttons=True,
