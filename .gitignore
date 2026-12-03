@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.env
+.env.*
+!.env.example
+*.session
+*.session-journal
+premium_queue_state.json
+premium_runner_state.json
+current_batch_state.json
+.DS_Store
+Thumbs.db
