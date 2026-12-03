@@ -5,14 +5,31 @@ import os
 import random
 import uuid
 import zipfile
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import numpy as np
 import piexif
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
-from aiogram.types import BufferedInputFile, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
+
+from archive_proxy_runner import (
+    ArchiveSessionTask,
+    build_tasks_for_archive,
+    check_proxy_tcp,
+    parse_proxy_string,
+    save_archive_state,
+    unpack_and_collect_sessions,
+)
 
 # --- НАСТРОЙКИ ---
 TOKEN = os.getenv("BOT_TOKEN")
@@ -20,11 +37,42 @@ DEFAULT_COPIES = 1
 MAX_COPIES = 30
 MIN_SWAP_RATIO = 0.15
 MAX_SWAP_RATIO = 0.75
+ACCOUNTS_PER_CARD = int(os.getenv("ACCOUNTS_PER_CARD", "3"))
+MIN_PAUSE = float(os.getenv("MIN_PAUSE", "8.0"))
+MAX_PAUSE = float(os.getenv("MAX_PAUSE", "20.0"))
+DEFAULT_CARDS = ["card_1", "card_2", "card_3", "card_4"]
+
+UPLOAD_DIR = Path("./uploaded_archives")
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
 album_buffer: dict[str, list[Message]] = {}
+
+
+@dataclass
+class PendingProxyJob:
+    chat_id: int
+    status_msg_id: int
+    archive_name: str
+    archive_path: Path
+    session_pairs: list[tuple[str, str | None]]
+
+
+@dataclass
+class ActiveBatchSession:
+    job_id: str
+    chat_id: int
+    status_msg_id: int
+    archive_name: str
+    tasks: list[ArchiveSessionTask]
+    current_idx: int = 0
+    busy_pause: bool = False
+
+
+pending_proxy_jobs: dict[int, PendingProxyJob] = {}
+active_batches: dict[str, ActiveBatchSession] = {}
 
 
 # =====================================================================
@@ -76,10 +124,6 @@ SAFE_CYRILLIC_TO_LATIN = {
 
 
 def homoglyph_swap_name(name: str) -> str:
-    """
-    Выборочно заменяет от 15% до 75% подходящих букв с максимальным разбросом
-    внутри этого диапазона, сохраняя визуальную чистоту строки.
-    """
     candidate_indices = [
         idx
         for idx, ch in enumerate(name)
@@ -112,7 +156,6 @@ def homoglyph_swap_name(name: str) -> str:
 
 
 def process_names_list(raw_text: str) -> str:
-    """Обрабатывает многострочный список имён, не трогая эмодзи и пробелы."""
     lines = raw_text.splitlines()
     result_lines = []
     for line in lines:
@@ -248,7 +291,7 @@ def generate_random_exif(profile_id: int = 0) -> bytes:
 
 
 # =====================================================================
-# --- ВИЗУАЛЬНАЯ УНИКАЛИЗАЦИЯ (БЕРЕЖНО ПОД АВАТАРКИ + ЗАМЕТНЫЙ ЭФФЕКТ) ---
+# --- ВИЗУАЛЬНАЯ УНИКАЛИЗАЦИЯ ---
 # =====================================================================
 def safe_rotate_and_crop(img: Image.Image, angle_deg: float) -> Image.Image:
     if abs(angle_deg) < 0.05:
@@ -517,7 +560,92 @@ def build_balanced_method_schedule(total_items: int) -> list[tuple[int, callable
 
 
 # =====================================================================
-# --- СБОРКА И ОТПРАВКА АРХИВА ---
+# --- ОДНО СООБЩЕНИЕ ПОД АРХИВ -> ПРОКСИ -> ОЧЕРЕДЬ ОПЛАТ ---
+# =====================================================================
+def batch_keyboard(job_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Оплатил / Пуш OK", callback_data=f"prem:ok:{job_id}"),
+                InlineKeyboardButton(text="⚠️ Ошибка", callback_data=f"prem:err:{job_id}"),
+            ],
+            [
+                InlineKeyboardButton(text="⏭ Пропустить", callback_data=f"prem:skip:{job_id}"),
+                InlineKeyboardButton(text="⏹ Стоп", callback_data=f"prem:stop:{job_id}"),
+            ],
+        ]
+    )
+
+
+def cancel_proxy_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Отменить архив", callback_data="prem:cancel_proxy")]
+        ]
+    )
+
+
+def format_batch_card(session: ActiveBatchSession, extra_line: str = "") -> str:
+    done_cnt = sum(1 for t in session.tasks if t.status == "done")
+    err_cnt = sum(1 for t in session.tasks if t.status == "error")
+    total_cnt = len(session.tasks)
+
+    if session.current_idx >= total_cnt:
+        lines = [
+            f"🏁 <b>Архив завершён:</b> <code>{session.archive_name}</code>",
+            f"Итог: ✅ {done_cnt} | ⚠️ {err_cnt} | Всего: {total_cnt}",
+        ]
+        if extra_line:
+            lines.append(extra_line)
+        return "\n".join(lines)
+
+    task = session.tasks[session.current_idx]
+    dp = task.device_profile
+    sess_name = Path(task.session_path).name
+    json_flag = "да" if task.json_path else "нет"
+
+    lines = [
+        f"📦 <b>Архив:</b> <code>{session.archive_name}</code> ({session.current_idx + 1}/{total_cnt})",
+        f"📊 Прогресс: ✅ {done_cnt} | ⚠️ {err_cnt}",
+        f"💳 <b>Карта:</b> <code>{task.card_alias}</code> (лимит {ACCOUNTS_PER_CARD} акка/карта)",
+        f"🌐 <b>Прокси:</b> <code>{task.proxy_url}</code>",
+        f"🗂 <b>Сессия:</b> <code>{sess_name}</code> (.json: {json_flag})",
+        f"📱 <b>Профиль:</b> {dp.get('device_model')} | {dp.get('system_version')} | {dp.get('app_version')}",
+        f"📌 <b>Статус:</b> <code>{task.status}</code>",
+    ]
+    if task.last_error:
+        lines.append(f"❗ <b>Примечание:</b> {task.last_error}")
+    if extra_line:
+        lines.append(extra_line)
+    return "\n".join(lines)
+
+
+async def update_session_message(session: ActiveBatchSession, text: str, with_buttons: bool = True) -> None:
+    try:
+        await bot.edit_message_text(
+            chat_id=session.chat_id,
+            message_id=session.status_msg_id,
+            text=text,
+            parse_mode="HTML",
+            reply_markup=batch_keyboard(session.job_id) if with_buttons else None,
+        )
+    except Exception:
+        pass
+
+
+def advance_to_next_task(session: ActiveBatchSession) -> bool:
+    while session.current_idx < len(session.tasks):
+        current = session.tasks[session.current_idx]
+        if current.status not in ("done", "error"):
+            current.status = "waiting_3ds_push"
+            save_archive_state(session.tasks, session.archive_name)
+            return True
+        session.current_idx += 1
+    return False
+
+
+# =====================================================================
+# --- СБОРКА И ОТПРАВКА АРХИВА УНИКАЛИЗАЦИИ ---
 # =====================================================================
 async def run_uniqueness_job(raw_images: list[bytes], copies: int, chat_id: int, status_msg: Message):
     zip_buffer = io.BytesIO()
@@ -607,10 +735,66 @@ async def finalize_album_collect(group_id: str, chat_id: int, prompt_msg: Messag
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
     await message.answer(
-        "Привет! Кинь фото или альбом — сразу верну архив с уникализированными копиями (по умолчанию 1 копия на фото).\n"
-        "Или скинь список имён текстом — заменю от 15% до 75% визуально одинаковых букв с разбросом.",
+        "Привет! Кинь фото или альбом — верну архив с уникализированными копиями.\n"
+        "Скинь список имён текстом — заменю от 15% до 75% визуально одинаковых букв.\n"
+        "Скинь <code>.zip</code> с сессиями (<code>.session</code> + <code>.json</code>) — прочитаю архив и запрошу прокси в одном сообщении.",
         parse_mode="HTML",
     )
+
+
+@dp.message(F.document)
+async def on_zip_document(message: Message):
+    doc = message.document
+    if not doc or not (doc.file_name or "").lower().endswith(".zip"):
+        return
+
+    chat_id = message.chat.id
+    status_msg = await message.reply("📦 Читаю архив с сессиями...")
+
+    archive_name = Path(doc.file_name).stem
+    local_zip = UPLOAD_DIR / f"{archive_name}_{uuid.uuid4().hex[:6]}.zip"
+
+    try:
+        tg_file = await bot.get_file(doc.file_id)
+        await bot.download_file(tg_file.file_path, destination=local_zip)
+        pairs = unpack_and_collect_sessions(local_zip)
+
+        if not pairs:
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=status_msg.message_id,
+                text=f"⚠️ В архиве <code>{doc.file_name}</code> не найдено <code>.session</code> файлов.",
+                parse_mode="HTML",
+            )
+            return
+
+        pending_proxy_jobs[chat_id] = PendingProxyJob(
+            chat_id=chat_id,
+            status_msg_id=status_msg.message_id,
+            archive_name=archive_name,
+            archive_path=local_zip,
+            session_pairs=pairs,
+        )
+
+        await bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=status_msg.message_id,
+            text=(
+                f"📦 <b>Архив прочитан:</b> <code>{doc.file_name}</code>\n"
+                f"Найдено сессий: <b>{len(pairs)}</b>\n\n"
+                f"Отправь строку прокси для этого архива (любой формат: <code>scheme://user:pass@host:port</code>, "
+                f"<code>user:pass@host:port</code>, <code>host:port:user:pass</code>, <code>host:port</code>):"
+            ),
+            parse_mode="HTML",
+            reply_markup=cancel_proxy_keyboard(),
+        )
+    except Exception as exc:
+        await bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=status_msg.message_id,
+            text=f"⚠️ Ошибка при чтении архива: <code>{exc}</code>",
+            parse_mode="HTML",
+        )
 
 
 @dp.message(F.photo)
@@ -633,12 +817,183 @@ async def on_photo(message: Message):
 
 
 @dp.message(F.text & ~F.text.startswith("/"))
-async def on_names_text(message: Message):
-    raw_text = message.text or ""
-    if not raw_text.strip():
+async def on_text(message: Message):
+    chat_id = message.chat.id
+    raw_text = (message.text or "").strip()
+    if not raw_text:
         return
+
+    # Если ждём прокси под загруженный архив — съедаем сообщение с прокси и обновляем то же сообщение
+    if chat_id in pending_proxy_jobs:
+        job = pending_proxy_jobs.pop(chat_id)
+        try:
+            await message.delete()
+        except Exception:
+            pass
+
+        try:
+            parsed = parse_proxy_string(raw_text)
+        except Exception as exc:
+            pending_proxy_jobs[chat_id] = job
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=job.status_msg_id,
+                text=(
+                    f"❌ <b>Неверный формат прокси:</b> <code>{exc}</code>\n"
+                    f"Сессий в архиве <code>{job.archive_name}</code>: <b>{len(job.session_pairs)}</b>\n"
+                    f"Повтори ввод прокси:"
+                ),
+                parse_mode="HTML",
+                reply_markup=cancel_proxy_keyboard(),
+            )
+            return
+
+        await bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=job.status_msg_id,
+            text=(
+                f"🔍 Проверяю прокси <code>{parsed.host}:{parsed.port}</code> "
+                f"для архива <code>{job.archive_name}</code>..."
+            ),
+            parse_mode="HTML",
+        )
+
+        ok, info = await check_proxy_tcp(parsed)
+        tasks = build_tasks_for_archive(
+            archive_name=job.archive_name,
+            proxy_for_archive=raw_text,
+            session_pairs=job.session_pairs,
+            card_aliases=DEFAULT_CARDS,
+            accounts_per_card=ACCOUNTS_PER_CARD,
+        )
+
+        if not ok:
+            for t in tasks:
+                t.status = "error"
+                t.last_error = info
+            save_archive_state(tasks, job.archive_name)
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=job.status_msg_id,
+                text=(
+                    f"❌ <b>Прокси не прошёл проверку:</b> <code>{info}</code>\n"
+                    f"Архив: <code>{job.archive_name}</code> ({len(tasks)} сессий)\n"
+                    f"Скинь новый <code>.zip</code> или отправь живой прокси для этого архива:"
+                ),
+                parse_mode="HTML",
+                reply_markup=cancel_proxy_keyboard(),
+            )
+            pending_proxy_jobs[chat_id] = job
+            return
+
+        for t in tasks:
+            t.status = "proxy_ok"
+        save_archive_state(tasks, job.archive_name)
+
+        job_id = uuid.uuid4().hex[:8]
+        session = ActiveBatchSession(
+            job_id=job_id,
+            chat_id=chat_id,
+            status_msg_id=job.status_msg_id,
+            archive_name=job.archive_name,
+            tasks=tasks,
+            current_idx=0,
+        )
+        advance_to_next_task(session)
+        active_batches[job_id] = session
+
+        await update_session_message(
+            session,
+            format_batch_card(session, extra_line=f"🌐 Прокси жив: <code>{info}</code>"),
+            with_buttons=True,
+        )
+        return
+
+    # Обычный текст — конвертер имён через гомоглифы
     converted = process_names_list(raw_text)
     await message.reply(converted)
+
+
+@dp.callback_query(F.data == "prem:cancel_proxy")
+async def cb_cancel_proxy(callback: CallbackQuery):
+    chat_id = callback.message.chat.id if callback.message else callback.from_user.id
+    pending_proxy_jobs.pop(chat_id, None)
+    try:
+        await callback.message.edit_text("🗑 Ожидание прокси для архива отменено.")
+    except Exception:
+        pass
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("prem:"))
+async def cb_batch_action(callback: CallbackQuery):
+    parts = (callback.data or "").split(":")
+    if len(parts) != 3:
+        await callback.answer()
+        return
+
+    _, action, job_id = parts
+    session = active_batches.get(job_id)
+    if not session:
+        await callback.answer("Очередь уже закрыта", show_alert=False)
+        return
+
+    if session.busy_pause:
+        await callback.answer("Подожди, идёт пауза между аккаунтами...", show_alert=False)
+        return
+
+    if session.current_idx >= len(session.tasks):
+        await callback.answer("Все аккаунты уже обработаны")
+        return
+
+    task = session.tasks[session.current_idx]
+
+    if action == "stop":
+        save_archive_state(session.tasks, session.archive_name)
+        active_batches.pop(job_id, None)
+        await update_session_message(
+            session,
+            format_batch_card(session, extra_line="⏹ <b>Очередь остановлена вручную.</b>"),
+            with_buttons=False,
+        )
+        await callback.answer("Остановлено")
+        return
+
+    if action == "ok":
+        task.status = "done"
+        task.last_error = ""
+        save_archive_state(session.tasks, session.archive_name)
+        session.current_idx += 1
+        await callback.answer("Засчитано как готовое")
+    elif action == "err":
+        task.status = "error"
+        task.last_error = "Ошибка оплаты / 3DS / пуша"
+        save_archive_state(session.tasks, session.archive_name)
+        session.current_idx += 1
+        await callback.answer("Отмечено как ошибка")
+    elif action == "skip":
+        task.last_error = "Пропущено пользователем"
+        save_archive_state(session.tasks, session.archive_name)
+        session.current_idx += 1
+        await callback.answer("Пропущено")
+
+    has_next = advance_to_next_task(session)
+    if not has_next:
+        active_batches.pop(job_id, None)
+        await update_session_message(session, format_batch_card(session), with_buttons=False)
+        return
+
+    pause = random.uniform(MIN_PAUSE, MAX_PAUSE)
+    session.busy_pause = True
+    await update_session_message(
+        session,
+        format_batch_card(session, extra_line=f"⏳ Пауза <code>{pause:.1f}s</code> перед следующим шагом..."),
+        with_buttons=False,
+    )
+    await asyncio.sleep(pause)
+    session.busy_pause = False
+
+    await update_session_message(session, format_batch_card(session), with_buttons=True)
 
 
 async def main():
