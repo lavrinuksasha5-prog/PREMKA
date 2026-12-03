@@ -30,9 +30,13 @@ from archive_proxy_runner import (
     save_archive_state,
     unpack_and_collect_sessions,
 )
+from telethon_premium_client import check_session_and_ping_premium_bot
 
 # --- НАСТРОЙКИ ---
 TOKEN = os.getenv("BOT_TOKEN")
+TG_API_ID_RAW = os.getenv("TG_API_ID", "").strip()
+TG_API_HASH = os.getenv("TG_API_HASH", "").strip()
+
 DEFAULT_COPIES = 1
 MAX_COPIES = 30
 MIN_SWAP_RATIO = 0.15
@@ -40,10 +44,13 @@ MAX_SWAP_RATIO = 0.75
 ACCOUNTS_PER_CARD = int(os.getenv("ACCOUNTS_PER_CARD", "3"))
 MIN_PAUSE = float(os.getenv("MIN_PAUSE", "8.0"))
 MAX_PAUSE = float(os.getenv("MAX_PAUSE", "20.0"))
-DEFAULT_CARDS = ["card_1", "card_2", "card_3", "card_4"]
+DEFAULT_CARDS = ["card_1", "card_2", "card_3", "card_4", "card_5"]
 
 UPLOAD_DIR = Path("./uploaded_archives")
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+if not TOKEN:
+    raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
@@ -68,11 +75,20 @@ class ActiveBatchSession:
     archive_name: str
     tasks: list[ArchiveSessionTask]
     current_idx: int = 0
-    busy_pause: bool = False
+    busy_action: bool = False
 
 
 pending_proxy_jobs: dict[int, PendingProxyJob] = {}
 active_batches: dict[str, ActiveBatchSession] = {}
+
+
+def get_tg_api_credentials() -> tuple[int | None, str | None]:
+    if not TG_API_ID_RAW or not TG_API_HASH:
+        return None, None
+    try:
+        return int(TG_API_ID_RAW), TG_API_HASH
+    except ValueError:
+        return None, None
 
 
 # =====================================================================
@@ -566,7 +582,7 @@ def batch_keyboard(job_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="✅ Оплатил / Пуш OK", callback_data=f"prem:ok:{job_id}"),
+                InlineKeyboardButton(text="🔄 Проверить / Куплено", callback_data=f"prem:check:{job_id}"),
                 InlineKeyboardButton(text="⚠️ Ошибка", callback_data=f"prem:err:{job_id}"),
             ],
             [
@@ -633,14 +649,61 @@ async def update_session_message(session: ActiveBatchSession, text: str, with_bu
         pass
 
 
-def advance_to_next_task(session: ActiveBatchSession) -> bool:
+async def prepare_current_task(session: ActiveBatchSession) -> bool:
+    """
+    Переводит указатель на следующий необработанный аккаунт,
+    проверяет сессию через Telethon и стучится в @PremiumBot (если ещё не Premium).
+    """
+    api_id, api_hash = get_tg_api_credentials()
+
     while session.current_idx < len(session.tasks):
-        current = session.tasks[session.current_idx]
-        if current.status not in ("done", "error"):
-            current.status = "waiting_3ds_push"
+        task = session.tasks[session.current_idx]
+        if task.status in ("done", "error"):
+            session.current_idx += 1
+            continue
+
+        if api_id is None or api_hash is None:
+            task.status = "waiting_3ds_push"
+            task.last_error = "Не заданы TG_API_ID / TG_API_HASH в переменных окружения"
             save_archive_state(session.tasks, session.archive_name)
             return True
-        session.current_idx += 1
+
+        await update_session_message(
+            session,
+            format_batch_card(session, extra_line="🔌 Подключаю сессию к @PremiumBot через Telethon..."),
+            with_buttons=False,
+        )
+
+        parsed = parse_proxy_string(task.proxy_raw)
+        res = await check_session_and_ping_premium_bot(
+            session_path=task.session_path,
+            json_path=task.json_path,
+            parsed_proxy=parsed,
+            api_id=api_id,
+            api_hash=api_hash,
+            ping_bot=True,
+        )
+
+        if not res.get("ok"):
+            task.status = "error"
+            task.last_error = res.get("error", "Ошибка подключения сессии")
+            save_archive_state(session.tasks, session.archive_name)
+            session.current_idx += 1
+            continue
+
+        if res.get("is_premium"):
+            task.status = "done"
+            task.last_error = "Premium уже активен на аккаунте"
+            save_archive_state(session.tasks, session.archive_name)
+            session.current_idx += 1
+            continue
+
+        task.status = "waiting_3ds_push"
+        bot_note = res.get("bot_note", "")
+        task.last_error = "" if bot_note == "OK" else bot_note
+        save_archive_state(session.tasks, session.archive_name)
+        return True
+
     return False
 
 
@@ -823,7 +886,6 @@ async def on_text(message: Message):
     if not raw_text:
         return
 
-    # Если ждём прокси под загруженный архив — съедаем сообщение с прокси и обновляем то же сообщение
     if chat_id in pending_proxy_jobs:
         job = pending_proxy_jobs.pop(chat_id)
         try:
@@ -899,8 +961,13 @@ async def on_text(message: Message):
             tasks=tasks,
             current_idx=0,
         )
-        advance_to_next_task(session)
         active_batches[job_id] = session
+
+        has_next = await prepare_current_task(session)
+        if not has_next:
+            active_batches.pop(job_id, None)
+            await update_session_message(session, format_batch_card(session), with_buttons=False)
+            return
 
         await update_session_message(
             session,
@@ -909,7 +976,6 @@ async def on_text(message: Message):
         )
         return
 
-    # Обычный текст — конвертер имён через гомоглифы
     converted = process_names_list(raw_text)
     await message.reply(converted)
 
@@ -938,8 +1004,8 @@ async def cb_batch_action(callback: CallbackQuery):
         await callback.answer("Очередь уже закрыта", show_alert=False)
         return
 
-    if session.busy_pause:
-        await callback.answer("Подожди, идёт пауза между аккаунтами...", show_alert=False)
+    if session.busy_action:
+        await callback.answer("Подожди, выполняется проверка или пауза...", show_alert=False)
         return
 
     if session.current_idx >= len(session.tasks):
@@ -959,39 +1025,83 @@ async def cb_batch_action(callback: CallbackQuery):
         await callback.answer("Остановлено")
         return
 
-    if action == "ok":
+    if action == "check":
+        session.busy_action = True
+        await callback.answer("Проверяю статус Premium...")
+        await update_session_message(
+            session,
+            format_batch_card(session, extra_line="🔄 Проверяю наличие Premium на аккаунте..."),
+            with_buttons=False,
+        )
+
+        api_id, api_hash = get_tg_api_credentials()
+        if api_id is None or api_hash is None:
+            session.busy_action = False
+            task.last_error = "Не заданы TG_API_ID / TG_API_HASH"
+            save_archive_state(session.tasks, session.archive_name)
+            await update_session_message(session, format_batch_card(session), with_buttons=True)
+            return
+
+        parsed = parse_proxy_string(task.proxy_raw)
+        res = await check_session_and_ping_premium_bot(
+            session_path=task.session_path,
+            json_path=task.json_path,
+            parsed_proxy=parsed,
+            api_id=api_id,
+            api_hash=api_hash,
+            ping_bot=False,
+        )
+
+        if not res.get("ok"):
+            session.busy_action = False
+            task.last_error = f"Проверка не прошла: {res.get('error', 'ошибка')}"
+            save_archive_state(session.tasks, session.archive_name)
+            await update_session_message(session, format_batch_card(session), with_buttons=True)
+            return
+
+        if not res.get("is_premium"):
+            session.busy_action = False
+            task.last_error = "Premium ещё не активирован на аккаунте"
+            save_archive_state(session.tasks, session.archive_name)
+            await update_session_message(session, format_batch_card(session), with_buttons=True)
+            return
+
+        # Premium подтверждён на аккаунте
         task.status = "done"
         task.last_error = ""
         save_archive_state(session.tasks, session.archive_name)
         session.current_idx += 1
-        await callback.answer("Засчитано как готовое")
+
     elif action == "err":
+        session.busy_action = True
+        await callback.answer("Отмечено как ошибка")
         task.status = "error"
         task.last_error = "Ошибка оплаты / 3DS / пуша"
         save_archive_state(session.tasks, session.archive_name)
         session.current_idx += 1
-        await callback.answer("Отмечено как ошибка")
+
     elif action == "skip":
+        session.busy_action = True
+        await callback.answer("Пропущено")
         task.last_error = "Пропущено пользователем"
         save_archive_state(session.tasks, session.archive_name)
         session.current_idx += 1
-        await callback.answer("Пропущено")
 
-    has_next = advance_to_next_task(session)
+    has_next = await prepare_current_task(session)
     if not has_next:
+        session.busy_action = False
         active_batches.pop(job_id, None)
         await update_session_message(session, format_batch_card(session), with_buttons=False)
         return
 
     pause = random.uniform(MIN_PAUSE, MAX_PAUSE)
-    session.busy_pause = True
     await update_session_message(
         session,
         format_batch_card(session, extra_line=f"⏳ Пауза <code>{pause:.1f}s</code> перед следующим шагом..."),
         with_buttons=False,
     )
     await asyncio.sleep(pause)
-    session.busy_pause = False
+    session.busy_action = False
 
     await update_session_message(session, format_batch_card(session), with_buttons=True)
 
