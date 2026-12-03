@@ -7,7 +7,6 @@ from typing import Literal
 from archive_proxy_runner import ParsedProxy, parse_proxy_string
 from strict_isolated_fingerprints import (
     IsolatedFingerprint,
-    fingerprint_to_dict if False else asdict,
     generate_batch_isolated_fingerprints,
 )
 
