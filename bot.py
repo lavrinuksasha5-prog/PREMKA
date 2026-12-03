@@ -5,7 +5,7 @@ import os
 import random
 import uuid
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -22,21 +22,16 @@ from aiogram.types import (
 )
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 
-from archive_proxy_runner import (
-    ArchiveSessionTask,
-    build_tasks_for_archive,
-    check_proxy_tcp,
-    parse_proxy_string,
-    save_archive_state,
-    unpack_and_collect_sessions,
+from archive_proxy_runner import check_proxy_tcp, parse_proxy_string
+from archive_tdata_runner import (
+    TdataAccountItem,
+    build_tdata_tasks,
+    save_tdata_state,
+    unpack_and_collect_tdata,
 )
-from telethon_premium_client import check_session_and_ping_premium_bot
 
 # --- НАСТРОЙКИ ---
 TOKEN = os.getenv("BOT_TOKEN")
-TG_API_ID_RAW = os.getenv("TG_API_ID", "").strip()
-TG_API_HASH = os.getenv("TG_API_HASH", "").strip()
-
 DEFAULT_COPIES = 1
 MAX_COPIES = 30
 MIN_SWAP_RATIO = 0.15
@@ -44,9 +39,9 @@ MAX_SWAP_RATIO = 0.75
 ACCOUNTS_PER_CARD = int(os.getenv("ACCOUNTS_PER_CARD", "3"))
 MIN_PAUSE = float(os.getenv("MIN_PAUSE", "8.0"))
 MAX_PAUSE = float(os.getenv("MAX_PAUSE", "20.0"))
-DEFAULT_CARDS = ["card_1", "card_2", "card_3", "card_4", "card_5"]
+DEFAULT_CARDS = ["card_1", "card_2", "card_3", "card_4", "card_5", "card_6"]
 
-UPLOAD_DIR = Path("./uploaded_archives")
+UPLOAD_DIR = Path("./uploaded_tdata_archives")
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 if not TOKEN:
@@ -64,31 +59,40 @@ class PendingProxyJob:
     status_msg_id: int
     archive_name: str
     archive_path: Path
-    session_pairs: list[tuple[str, str | None]]
+    tdata_entries: list[tuple[str, str]]
 
 
 @dataclass
-class ActiveBatchSession:
+class CardSlotInfo:
+    card_alias: str
+    card_hint: str = ""
+    used_count: int = 0
+
+
+@dataclass
+class ActiveTdataSession:
     job_id: str
     chat_id: int
     status_msg_id: int
     archive_name: str
-    tasks: list[ArchiveSessionTask]
+    tasks: list[TdataAccountItem]
     current_idx: int = 0
-    busy_action: bool = False
+    awaiting_card_input: bool = False
+    card_slots: dict[str, CardSlotInfo] = field(default_factory=dict)
+    busy_pause: bool = False
 
 
 pending_proxy_jobs: dict[int, PendingProxyJob] = {}
-active_batches: dict[str, ActiveBatchSession] = {}
+active_sessions: dict[str, ActiveTdataSession] = {}
+card_input_waiting_chat: dict[int, str] = {}
 
 
-def get_tg_api_credentials() -> tuple[int | None, str | None]:
-    if not TG_API_ID_RAW or not TG_API_HASH:
-        return None, None
-    try:
-        return int(TG_API_ID_RAW), TG_API_HASH
-    except ValueError:
-        return None, None
+def mask_card_value(raw_card: str) -> str:
+    compact = " ".join(raw_card.split())
+    digits = "".join(ch for ch in compact if ch.isdigit())
+    if len(digits) >= 4:
+        return f"•••• {digits[-4:]}"
+    return compact[:24] if len(compact) > 24 else compact
 
 
 # =====================================================================
@@ -576,18 +580,22 @@ def build_balanced_method_schedule(total_items: int) -> list[tuple[int, callable
 
 
 # =====================================================================
-# --- ОДНО СООБЩЕНИЕ ПОД АРХИВ -> ПРОКСИ -> ОЧЕРЕДЬ ОПЛАТ ---
+# --- ОДНО СООБЩЕНИЕ ПОД TDATA -> ПРОКСИ -> КАРТА -> КУПИТЬ -> ПРОВЕРКА ---
 # =====================================================================
-def batch_keyboard(job_id: str) -> InlineKeyboardMarkup:
+def tdata_keyboard(session: ActiveTdataSession) -> InlineKeyboardMarkup:
+    jid = session.job_id
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="🔄 Проверить / Куплено", callback_data=f"prem:check:{job_id}"),
-                InlineKeyboardButton(text="⚠️ Ошибка", callback_data=f"prem:err:{job_id}"),
+                InlineKeyboardButton(text="💳 Купить премку", callback_data=f"td:buy:{jid}"),
+                InlineKeyboardButton(text="🔄 Куплена / Далее", callback_data=f"td:confirm:{jid}"),
             ],
             [
-                InlineKeyboardButton(text="⏭ Пропустить", callback_data=f"prem:skip:{job_id}"),
-                InlineKeyboardButton(text="⏹ Стоп", callback_data=f"prem:stop:{job_id}"),
+                InlineKeyboardButton(text="⚠️ Ошибка", callback_data=f"td:err:{jid}"),
+                InlineKeyboardButton(text="⏭ Пропустить", callback_data=f"td:skip:{jid}"),
+            ],
+            [
+                InlineKeyboardButton(text="⏹ Стоп", callback_data=f"td:stop:{jid}"),
             ],
         ]
     )
@@ -596,37 +604,48 @@ def batch_keyboard(job_id: str) -> InlineKeyboardMarkup:
 def cancel_proxy_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="❌ Отменить архив", callback_data="prem:cancel_proxy")]
+            [InlineKeyboardButton(text="❌ Отменить архив", callback_data="td:cancel_proxy")]
         ]
     )
 
 
-def format_batch_card(session: ActiveBatchSession, extra_line: str = "") -> str:
+def format_tdata_card(session: ActiveTdataSession, extra_line: str = "") -> str:
     done_cnt = sum(1 for t in session.tasks if t.status == "done")
     err_cnt = sum(1 for t in session.tasks if t.status == "error")
     total_cnt = len(session.tasks)
 
     if session.current_idx >= total_cnt:
         lines = [
-            f"🏁 <b>Архив завершён:</b> <code>{session.archive_name}</code>",
-            f"Итог: ✅ {done_cnt} | ⚠️ {err_cnt} | Всего: {total_cnt}",
+            f"🏁 <b>Архив tdata завершён:</b> <code>{session.archive_name}</code>",
+            f"Итог: ✅ Куплено {done_cnt} | ⚠️ Ошибок {err_cnt} | Всего: {total_cnt}",
         ]
         if extra_line:
             lines.append(extra_line)
         return "\n".join(lines)
 
     task = session.tasks[session.current_idx]
-    dp = task.device_profile
-    sess_name = Path(task.session_path).name
-    json_flag = "да" if task.json_path else "нет"
+    slot = session.card_slots.get(task.card_alias)
+    card_state_str = f"<code>{task.card_alias}</code>"
+    if slot and slot.card_hint:
+        card_state_str += f" ({slot.card_hint}, {slot.used_count}/{ACCOUNTS_PER_CARD})"
+    else:
+        card_state_str += f" (не задана, слот 0/{ACCOUNTS_PER_CARD})"
+
+    fp = task.fingerprint or {}
+    fp_line = (
+        f"🧬 <b>Отпечаток:</b> <code>{fp.get('fp_id', '-')}</code> | "
+        f"{fp.get('device_model', '-')} | {fp.get('system_version', '-')} | "
+        f"{fp.get('app_version', '-')} | {fp.get('system_lang_code', '-')} | "
+        f"{fp.get('timezone', '-')} | {fp.get('screen_resolution', '-')}"
+    )
 
     lines = [
-        f"📦 <b>Архив:</b> <code>{session.archive_name}</code> ({session.current_idx + 1}/{total_cnt})",
+        f"📦 <b>Архив tdata:</b> <code>{session.archive_name}</code> ({session.current_idx + 1}/{total_cnt})",
         f"📊 Прогресс: ✅ {done_cnt} | ⚠️ {err_cnt}",
-        f"💳 <b>Карта:</b> <code>{task.card_alias}</code> (лимит {ACCOUNTS_PER_CARD} акка/карта)",
+        f"💳 <b>Карта:</b> {card_state_str}",
         f"🌐 <b>Прокси:</b> <code>{task.proxy_url}</code>",
-        f"🗂 <b>Сессия:</b> <code>{sess_name}</code> (.json: {json_flag})",
-        f"📱 <b>Профиль:</b> {dp.get('device_model')} | {dp.get('system_version')} | {dp.get('app_version')}",
+        f"🗂 <b>Аккаунт:</b> <code>{task.label}</code>",
+        fp_line,
         f"📌 <b>Статус:</b> <code>{task.status}</code>",
     ]
     if task.last_error:
@@ -636,74 +655,27 @@ def format_batch_card(session: ActiveBatchSession, extra_line: str = "") -> str:
     return "\n".join(lines)
 
 
-async def update_session_message(session: ActiveBatchSession, text: str, with_buttons: bool = True) -> None:
+async def edit_session_msg(session: ActiveTdataSession, text: str, with_buttons: bool = True) -> None:
     try:
         await bot.edit_message_text(
             chat_id=session.chat_id,
             message_id=session.status_msg_id,
             text=text,
             parse_mode="HTML",
-            reply_markup=batch_keyboard(session.job_id) if with_buttons else None,
+            reply_markup=tdata_keyboard(session) if with_buttons else None,
         )
     except Exception:
         pass
 
 
-async def prepare_current_task(session: ActiveBatchSession) -> bool:
-    """
-    Переводит указатель на следующий необработанный аккаунт,
-    проверяет сессию через Telethon и стучится в @PremiumBot (если ещё не Premium).
-    """
-    api_id, api_hash = get_tg_api_credentials()
-
+def move_to_next_tdata(session: ActiveTdataSession) -> bool:
     while session.current_idx < len(session.tasks):
-        task = session.tasks[session.current_idx]
-        if task.status in ("done", "error"):
-            session.current_idx += 1
-            continue
-
-        if api_id is None or api_hash is None:
-            task.status = "waiting_3ds_push"
-            task.last_error = "Не заданы TG_API_ID / TG_API_HASH в переменных окружения"
-            save_archive_state(session.tasks, session.archive_name)
+        cur = session.tasks[session.current_idx]
+        if cur.status not in ("done", "error", "skipped"):
+            cur.status = "ready_to_buy"
+            save_tdata_state(session.tasks, session.archive_name)
             return True
-
-        await update_session_message(
-            session,
-            format_batch_card(session, extra_line="🔌 Подключаю сессию к @PremiumBot через Telethon..."),
-            with_buttons=False,
-        )
-
-        parsed = parse_proxy_string(task.proxy_raw)
-        res = await check_session_and_ping_premium_bot(
-            session_path=task.session_path,
-            json_path=task.json_path,
-            parsed_proxy=parsed,
-            api_id=api_id,
-            api_hash=api_hash,
-            ping_bot=True,
-        )
-
-        if not res.get("ok"):
-            task.status = "error"
-            task.last_error = res.get("error", "Ошибка подключения сессии")
-            save_archive_state(session.tasks, session.archive_name)
-            session.current_idx += 1
-            continue
-
-        if res.get("is_premium"):
-            task.status = "done"
-            task.last_error = "Premium уже активен на аккаунте"
-            save_archive_state(session.tasks, session.archive_name)
-            session.current_idx += 1
-            continue
-
-        task.status = "waiting_3ds_push"
-        bot_note = res.get("bot_note", "")
-        task.last_error = "" if bot_note == "OK" else bot_note
-        save_archive_state(session.tasks, session.archive_name)
-        return True
-
+        session.current_idx += 1
     return False
 
 
@@ -800,7 +772,7 @@ async def cmd_start(message: Message):
     await message.answer(
         "Привет! Кинь фото или альбом — верну архив с уникализированными копиями.\n"
         "Скинь список имён текстом — заменю от 15% до 75% визуально одинаковых букв.\n"
-        "Скинь <code>.zip</code> с сессиями (<code>.session</code> + <code>.json</code>) — прочитаю архив и запрошу прокси в одном сообщении.",
+        "Скинь <code>.zip</code> с <code>tdata</code> — прочитаю архив, запрошу прокси и проведу по очереди (1 карта на 3 аккаунта).",
         parse_mode="HTML",
     )
 
@@ -812,7 +784,7 @@ async def on_zip_document(message: Message):
         return
 
     chat_id = message.chat.id
-    status_msg = await message.reply("📦 Читаю архив с сессиями...")
+    status_msg = await message.reply("📦 Читаю архив с tdata...")
 
     archive_name = Path(doc.file_name).stem
     local_zip = UPLOAD_DIR / f"{archive_name}_{uuid.uuid4().hex[:6]}.zip"
@@ -820,13 +792,13 @@ async def on_zip_document(message: Message):
     try:
         tg_file = await bot.get_file(doc.file_id)
         await bot.download_file(tg_file.file_path, destination=local_zip)
-        pairs = unpack_and_collect_sessions(local_zip)
+        entries = unpack_and_collect_tdata(local_zip)
 
-        if not pairs:
+        if not entries:
             await bot.edit_message_text(
                 chat_id=chat_id,
                 message_id=status_msg.message_id,
-                text=f"⚠️ В архиве <code>{doc.file_name}</code> не найдено <code>.session</code> файлов.",
+                text=f"⚠️ В архиве <code>{doc.file_name}</code> не найдено папок/сессий <code>tdata</code>.",
                 parse_mode="HTML",
             )
             return
@@ -836,16 +808,16 @@ async def on_zip_document(message: Message):
             status_msg_id=status_msg.message_id,
             archive_name=archive_name,
             archive_path=local_zip,
-            session_pairs=pairs,
+            tdata_entries=entries,
         )
 
         await bot.edit_message_text(
             chat_id=chat_id,
             message_id=status_msg.message_id,
             text=(
-                f"📦 <b>Архив прочитан:</b> <code>{doc.file_name}</code>\n"
-                f"Найдено сессий: <b>{len(pairs)}</b>\n\n"
-                f"Отправь строку прокси для этого архива (любой формат: <code>scheme://user:pass@host:port</code>, "
+                f"📦 <b>Архив tdata прочитан:</b> <code>{doc.file_name}</code>\n"
+                f"Найдено аккаунтов/папок: <b>{len(entries)}</b>\n\n"
+                f"Отправь прокси для этого архива (любой формат: <code>scheme://user:pass@host:port</code>, "
                 f"<code>user:pass@host:port</code>, <code>host:port:user:pass</code>, <code>host:port</code>):"
             ),
             parse_mode="HTML",
@@ -902,7 +874,7 @@ async def on_text(message: Message):
                 message_id=job.status_msg_id,
                 text=(
                     f"❌ <b>Неверный формат прокси:</b> <code>{exc}</code>\n"
-                    f"Сессий в архиве <code>{job.archive_name}</code>: <b>{len(job.session_pairs)}</b>\n"
+                    f"Аккаунтов в архиве <code>{job.archive_name}</code>: <b>{len(job.tdata_entries)}</b>\n"
                     f"Повтори ввод прокси:"
                 ),
                 parse_mode="HTML",
@@ -921,10 +893,10 @@ async def on_text(message: Message):
         )
 
         ok, info = await check_proxy_tcp(parsed)
-        tasks = build_tasks_for_archive(
+        tasks = build_tdata_tasks(
             archive_name=job.archive_name,
             proxy_for_archive=raw_text,
-            session_pairs=job.session_pairs,
+            tdata_entries=job.tdata_entries,
             card_aliases=DEFAULT_CARDS,
             accounts_per_card=ACCOUNTS_PER_CARD,
         )
@@ -933,14 +905,14 @@ async def on_text(message: Message):
             for t in tasks:
                 t.status = "error"
                 t.last_error = info
-            save_archive_state(tasks, job.archive_name)
+            save_tdata_state(tasks, job.archive_name)
             await bot.edit_message_text(
                 chat_id=chat_id,
                 message_id=job.status_msg_id,
                 text=(
                     f"❌ <b>Прокси не прошёл проверку:</b> <code>{info}</code>\n"
-                    f"Архив: <code>{job.archive_name}</code> ({len(tasks)} сессий)\n"
-                    f"Скинь новый <code>.zip</code> или отправь живой прокси для этого архива:"
+                    f"Архив: <code>{job.archive_name}</code> ({len(tasks)} tdata)\n"
+                    f"Отправь живой прокси для этого архива или скинь новый <code>.zip</code>:"
                 ),
                 parse_mode="HTML",
                 reply_markup=cancel_proxy_keyboard(),
@@ -948,30 +920,63 @@ async def on_text(message: Message):
             pending_proxy_jobs[chat_id] = job
             return
 
-        for t in tasks:
-            t.status = "proxy_ok"
-        save_archive_state(tasks, job.archive_name)
-
         job_id = uuid.uuid4().hex[:8]
-        session = ActiveBatchSession(
+        slots: dict[str, CardSlotInfo] = {}
+        for t in tasks:
+            if t.card_alias not in slots:
+                slots[t.card_alias] = CardSlotInfo(card_alias=t.card_alias)
+
+        session = ActiveTdataSession(
             job_id=job_id,
             chat_id=chat_id,
             status_msg_id=job.status_msg_id,
             archive_name=job.archive_name,
             tasks=tasks,
             current_idx=0,
+            card_slots=slots,
         )
-        active_batches[job_id] = session
+        move_to_next_tdata(session)
+        save_tdata_state(tasks, job.archive_name)
+        active_sessions[job_id] = session
 
-        has_next = await prepare_current_task(session)
-        if not has_next:
-            active_batches.pop(job_id, None)
-            await update_session_message(session, format_batch_card(session), with_buttons=False)
+        await edit_session_msg(
+            session,
+            format_tdata_card(
+                session,
+                extra_line=f"🌐 Прокси жив: <code>{info}</code>. Нажми <b>💳 Купить премку</b>.",
+            ),
+            with_buttons=True,
+        )
+        return
+
+    if chat_id in card_input_waiting_chat:
+        job_id = card_input_waiting_chat.pop(chat_id)
+        try:
+            await message.delete()
+        except Exception:
+            pass
+
+        session = active_sessions.get(job_id)
+        if not session or session.current_idx >= len(session.tasks):
             return
 
-        await update_session_message(
+        session.awaiting_card_input = False
+        task = session.tasks[session.current_idx]
+        slot = session.card_slots.setdefault(task.card_alias, CardSlotInfo(card_alias=task.card_alias))
+        slot.card_hint = mask_card_value(raw_text)
+        task.status = "waiting_card_or_push"
+        task.last_error = ""
+        save_tdata_state(session.tasks, session.archive_name)
+
+        await edit_session_msg(
             session,
-            format_batch_card(session, extra_line=f"🌐 Прокси жив: <code>{info}</code>"),
+            format_tdata_card(
+                session,
+                extra_line=(
+                    f"💳 Карта привязана к слоту <code>{task.card_alias}</code> ({slot.card_hint}). "
+                    f"Подтверди пуш в банке и жми <b>🔄 Куплена / Далее</b>."
+                ),
+            ),
             with_buttons=True,
         )
         return
@@ -980,130 +985,159 @@ async def on_text(message: Message):
     await message.reply(converted)
 
 
-@dp.callback_query(F.data == "prem:cancel_proxy")
+@dp.callback_query(F.data == "td:cancel_proxy")
 async def cb_cancel_proxy(callback: CallbackQuery):
     chat_id = callback.message.chat.id if callback.message else callback.from_user.id
     pending_proxy_jobs.pop(chat_id, None)
+    card_input_waiting_chat.pop(chat_id, None)
     try:
-        await callback.message.edit_text("🗑 Ожидание прокси для архива отменено.")
+        await callback.message.edit_text("🗑 Ожидание прокси для архива tdata отменено.")
     except Exception:
         pass
     await callback.answer()
 
 
-@dp.callback_query(F.data.startswith("prem:"))
-async def cb_batch_action(callback: CallbackQuery):
+@dp.callback_query(F.data.startswith("td:"))
+async def cb_tdata_action(callback: CallbackQuery):
     parts = (callback.data or "").split(":")
     if len(parts) != 3:
         await callback.answer()
         return
 
     _, action, job_id = parts
-    session = active_batches.get(job_id)
+    session = active_sessions.get(job_id)
     if not session:
-        await callback.answer("Очередь уже закрыта", show_alert=False)
+        await callback.answer("Сессия очереди закрыта", show_alert=False)
         return
 
-    if session.busy_action:
-        await callback.answer("Подожди, выполняется проверка или пауза...", show_alert=False)
+    if session.busy_pause:
+        await callback.answer("Идёт пауза между аккаунтами...", show_alert=False)
         return
 
     if session.current_idx >= len(session.tasks):
-        await callback.answer("Все аккаунты уже обработаны")
+        await callback.answer("Очередь уже завершена")
         return
 
     task = session.tasks[session.current_idx]
+    slot = session.card_slots.setdefault(task.card_alias, CardSlotInfo(card_alias=task.card_alias))
 
     if action == "stop":
-        save_archive_state(session.tasks, session.archive_name)
-        active_batches.pop(job_id, None)
-        await update_session_message(
+        card_input_waiting_chat.pop(session.chat_id, None)
+        save_tdata_state(session.tasks, session.archive_name)
+        active_sessions.pop(job_id, None)
+        await edit_session_msg(
             session,
-            format_batch_card(session, extra_line="⏹ <b>Очередь остановлена вручную.</b>"),
+            format_tdata_card(session, extra_line="⏹ <b>Очередь остановлена.</b>"),
             with_buttons=False,
         )
         await callback.answer("Остановлено")
         return
 
-    if action == "check":
-        session.busy_action = True
-        await callback.answer("Проверяю статус Premium...")
-        await update_session_message(
-            session,
-            format_batch_card(session, extra_line="🔄 Проверяю наличие Premium на аккаунте..."),
-            with_buttons=False,
-        )
-
-        api_id, api_hash = get_tg_api_credentials()
-        if api_id is None or api_hash is None:
-            session.busy_action = False
-            task.last_error = "Не заданы TG_API_ID / TG_API_HASH"
-            save_archive_state(session.tasks, session.archive_name)
-            await update_session_message(session, format_batch_card(session), with_buttons=True)
+    if action == "buy":
+        if not slot.card_hint:
+            session.awaiting_card_input = True
+            card_input_waiting_chat[session.chat_id] = job_id
+            await callback.answer("Отправь данные карты для слота")
+            await edit_session_msg(
+                session,
+                format_tdata_card(
+                    session,
+                    extra_line=(
+                        f"⌨️ Отправь реквизиты для <code>{task.card_alias}</code> одним сообщением "
+                        f"(бот удалит сообщение с картой и оставит маску на {ACCOUNTS_PER_CARD} акка)."
+                    ),
+                ),
+                with_buttons=True,
+            )
             return
 
-        parsed = parse_proxy_string(task.proxy_raw)
-        res = await check_session_and_ping_premium_bot(
-            session_path=task.session_path,
-            json_path=task.json_path,
-            parsed_proxy=parsed,
-            api_id=api_id,
-            api_hash=api_hash,
-            ping_bot=False,
-        )
-
-        if not res.get("ok"):
-            session.busy_action = False
-            task.last_error = f"Проверка не прошла: {res.get('error', 'ошибка')}"
-            save_archive_state(session.tasks, session.archive_name)
-            await update_session_message(session, format_batch_card(session), with_buttons=True)
-            return
-
-        if not res.get("is_premium"):
-            session.busy_action = False
-            task.last_error = "Premium ещё не активирован на аккаунте"
-            save_archive_state(session.tasks, session.archive_name)
-            await update_session_message(session, format_batch_card(session), with_buttons=True)
-            return
-
-        # Premium подтверждён на аккаунте
-        task.status = "done"
+        task.status = "waiting_card_or_push"
         task.last_error = ""
-        save_archive_state(session.tasks, session.archive_name)
-        session.current_idx += 1
-
-    elif action == "err":
-        session.busy_action = True
-        await callback.answer("Отмечено как ошибка")
-        task.status = "error"
-        task.last_error = "Ошибка оплаты / 3DS / пуша"
-        save_archive_state(session.tasks, session.archive_name)
-        session.current_idx += 1
-
-    elif action == "skip":
-        session.busy_action = True
-        await callback.answer("Пропущено")
-        task.last_error = "Пропущено пользователем"
-        save_archive_state(session.tasks, session.archive_name)
-        session.current_idx += 1
-
-    has_next = await prepare_current_task(session)
-    if not has_next:
-        session.busy_action = False
-        active_batches.pop(job_id, None)
-        await update_session_message(session, format_batch_card(session), with_buttons=False)
+        save_tdata_state(session.tasks, session.archive_name)
+        await callback.answer("Подтверди пуш в банке")
+        await edit_session_msg(
+            session,
+            format_tdata_card(
+                session,
+                extra_line=(
+                    f"📲 Оплата запущена по <code>{task.card_alias}</code> ({slot.card_hint}). "
+                    f"Прими пуш в банке и нажми <b>🔄 Куплена / Далее</b>."
+                ),
+            ),
+            with_buttons=True,
+        )
         return
 
-    pause = random.uniform(MIN_PAUSE, MAX_PAUSE)
-    await update_session_message(
-        session,
-        format_batch_card(session, extra_line=f"⏳ Пауза <code>{pause:.1f}s</code> перед следующим шагом..."),
-        with_buttons=False,
-    )
-    await asyncio.sleep(pause)
-    session.busy_action = False
+    if action == "confirm":
+        session.busy_pause = True
+        await callback.answer("Премка засчитана, продолжаю...")
+        task.status = "done"
+        task.last_error = ""
+        slot.used_count += 1
+        session.current_idx += 1
+        save_tdata_state(session.tasks, session.archive_name)
 
-    await update_session_message(session, format_batch_card(session), with_buttons=True)
+        has_next = move_to_next_tdata(session)
+        if not has_next:
+            session.busy_pause = False
+            active_sessions.pop(job_id, None)
+            await edit_session_msg(
+                session,
+                format_tdata_card(session, extra_line="✅ <b>Премка куплена! Все аккаунты пройдены.</b>"),
+                with_buttons=False,
+            )
+            return
+
+        pause = random.uniform(MIN_PAUSE, MAX_PAUSE)
+        await edit_session_msg(
+            session,
+            format_tdata_card(
+                session,
+                extra_line=f"✅ <b>Премка куплена!</b> Пауза <code>{pause:.1f}s</code> перед следующим...",
+            ),
+            with_buttons=False,
+        )
+        await asyncio.sleep(pause)
+        session.busy_pause = False
+        await edit_session_msg(
+            session,
+            format_tdata_card(session, extra_line="✅ <b>Премка куплена!</b> Перешли к следующему аккаунту."),
+            with_buttons=True,
+        )
+        return
+
+    if action == "err":
+        session.busy_pause = True
+        await callback.answer("Отмечено как ошибка")
+        task.status = "error"
+        task.last_error = "Ошибка оплаты / пуша"
+        session.current_idx += 1
+        save_tdata_state(session.tasks, session.archive_name)
+
+        has_next = move_to_next_tdata(session)
+        session.busy_pause = False
+        if not has_next:
+            active_sessions.pop(job_id, None)
+            await edit_session_msg(session, format_tdata_card(session), with_buttons=False)
+            return
+        await edit_session_msg(session, format_tdata_card(session), with_buttons=True)
+        return
+
+    if action == "skip":
+        session.busy_pause = True
+        await callback.answer("Пропущено")
+        task.status = "skipped"
+        task.last_error = "Пропущено"
+        session.current_idx += 1
+        save_tdata_state(session.tasks, session.archive_name)
+
+        has_next = move_to_next_tdata(session)
+        session.busy_pause = False
+        if not has_next:
+            active_sessions.pop(job_id, None)
+            await edit_session_msg(session, format_tdata_card(session), with_buttons=False)
+            return
+        await edit_session_msg(session, format_tdata_card(session), with_buttons=True)
 
 
 async def main():
