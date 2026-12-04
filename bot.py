@@ -25,7 +25,7 @@ from aiogram.types import (
 from PIL import Image, ImageEnhance, ImageOps
 
 from archive_proxy_runner import check_proxy_tcp, parse_proxy_string
-from vps_client import get_job_status, send_archive_to_vps
+from vps_client import open_tdata_on_vps, send_archive_to_vps
 
 # --- НАСТРОЙКИ ---
 TOKEN = os.getenv("BOT_TOKEN")
@@ -56,6 +56,7 @@ class PendingVpsArchive:
 class CardSlot:
     card_id: str
     label: str
+    secret_payload: str
     used_count: int = 0
     max_count: int = MAX_ACCOUNTS_PER_CARD
 
@@ -486,6 +487,7 @@ def build_card_slot(raw_card_text: str, card_num: int) -> CardSlot:
     return CardSlot(
         card_id=f"card_{card_num}",
         label=f"•••• {last4}",
+        secret_payload=raw_card_text.strip(),
         used_count=0,
         max_count=MAX_ACCOUNTS_PER_CARD,
     )
@@ -564,7 +566,7 @@ def render_session_text(sess: PurchaseSession) -> str:
     else:
         lines.extend([
             f"\n📌 <b>Статус:</b> <code>{acc.status}</code>",
-            "➡️ Подтверди пуш в банке и нажми <b>«Куплена / Далее»</b> — запишу премку и перейду на следующий аккаунт.",
+            "➡️ Нажми <b>«Купить премку»</b> (софт откроет профиль на VPS под прокси и отпечатком), подтверди пуш в банке со второго телефона и жми <b>«Куплена / Далее»</b>.",
         ])
 
     return "\n".join(lines)
@@ -804,9 +806,33 @@ async def cb_push_hint(callback: CallbackQuery):
         await callback.answer("Активная очередь не найдена.", show_alert=False)
         return
 
-    sess.current_account.status = "waiting_push_confirm"
+    acc = sess.current_account
+    if not sess.job_id:
+        await callback.answer("Нет VPS job_id для запуска профиля.", show_alert=True)
+        return
+
+    acc.status = "opening_tg_desktop"
     await refresh_session_message(sess)
-    await callback.answer("Подтверди пуш в банке и нажми «Куплена / Далее».", show_alert=False)
+
+    try:
+        res = await open_tdata_on_vps(
+            job_id=sess.job_id,
+            index=acc.index,
+            proxy=sess.proxy_raw,
+            fingerprint=acc.fingerprint,
+            card_info=sess.active_card.secret_payload if sess.active_card else None,
+        )
+        pid = res.get("pid")
+        label = res.get("account_label") or acc.name
+        acc.status = "waiting_push_confirm"
+        sess.vps_note = f"opened #{acc.index} ({label}) PID={pid} — жди пуш в банке"
+        await refresh_session_message(sess)
+        await callback.answer(f"Открыт {label} (PID={pid}). Подтверди пуш в банке!", show_alert=False)
+    except Exception as exc:
+        acc.status = "open_failed"
+        sess.vps_note = f"open error: {exc}"
+        await refresh_session_message(sess)
+        await callback.answer(f"Ошибка открытия на VPS: {exc}", show_alert=True)
 
 
 @dp.callback_query(F.data == "td:bought_next")
@@ -823,7 +849,6 @@ async def cb_bought_next(callback: CallbackQuery):
     if sess.active_card:
         sess.active_card.used_count += 1
 
-    # Переводим очередь на следующий аккаунт
     sess.current_idx += 1
 
     if sess.current_account is None:
@@ -831,7 +856,6 @@ async def cb_bought_next(callback: CallbackQuery):
         await callback.answer(f"Купили премку на {acc.name}! Очередь завершена.", show_alert=False)
         return
 
-    # Проверяем лимит 1 карта = 3 аккаунта
     if sess.active_card and sess.active_card.is_full:
         sess.waiting_for_card = True
         await refresh_session_message(sess)
