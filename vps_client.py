@@ -27,19 +27,37 @@ async def send_archive_to_vps(
     chat_id: int,
     proxy: str,
     ping_bot: bool = True,
+    two_fa: str | None = None,
+    card_info: str | None = None,
 ) -> dict:
     url, token = _get_worker_config()
-    data = {
+    data: dict[str, str] = {
         "chat_id": str(chat_id),
         "proxy": proxy,
         "ping_bot": "true" if ping_bot else "false",
     }
+    if two_fa:
+        data["two_fa"] = two_fa
+    if card_info:
+        data["card_info"] = card_info
+
     files = {"archive": (filename, zip_bytes, "application/zip")}
     async with httpx.AsyncClient(timeout=60.0) as client:
         resp = await client.post(
             f"{url}/jobs",
             data=data,
             files=files,
+            headers={"X-Worker-Token": token},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def get_job_status(job_id: str) -> dict:
+    url, token = _get_worker_config()
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get(
+            f"{url}/jobs/{job_id}",
             headers={"X-Worker-Token": token},
         )
         resp.raise_for_status()
