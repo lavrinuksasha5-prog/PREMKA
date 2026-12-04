@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import io
 import math
 import os
@@ -6,7 +7,7 @@ import random
 import re
 import uuid
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from aiogram.types import (
 from PIL import Image, ImageEnhance, ImageOps
 
 from archive_proxy_runner import check_proxy_tcp, parse_proxy_string
-from vps_client import send_archive_to_vps
+from vps_client import get_job_status, send_archive_to_vps
 
 # --- НАСТРОЙКИ ---
 TOKEN = os.getenv("BOT_TOKEN")
@@ -32,6 +33,7 @@ DEFAULT_COPIES = 1
 MAX_COPIES = 30
 MIN_SWAP_RATIO = 0.15
 MAX_SWAP_RATIO = 0.75
+MAX_ACCOUNTS_PER_CARD = 3
 
 if not TOKEN:
     raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
@@ -50,7 +52,57 @@ class PendingVpsArchive:
     zip_bytes: bytes
 
 
+@dataclass
+class CardSlot:
+    card_id: str
+    label: str
+    used_count: int = 0
+    max_count: int = MAX_ACCOUNTS_PER_CARD
+
+    @property
+    def is_full(self) -> bool:
+        return self.used_count >= self.max_count
+
+    def formatted(self) -> str:
+        return f"{self.card_id} ({self.label}, {self.used_count}/{self.max_count})"
+
+
+@dataclass
+class AccountItem:
+    index: int
+    name: str
+    fingerprint: str
+    status: str = "waiting_card_or_push"
+    note: str = ""
+
+
+@dataclass
+class PurchaseSession:
+    chat_id: int
+    msg_id: int
+    archive_name: str
+    proxy_raw: str
+    accounts: list[AccountItem]
+    current_idx: int = 0
+    ok_count: int = 0
+    fail_count: int = 0
+    card_counter: int = 0
+    active_card: CardSlot | None = None
+    waiting_for_card: bool = False
+    stopped: bool = False
+    job_id: str | None = None
+    vps_note: str = ""
+    history: list[str] = field(default_factory=list)
+
+    @property
+    def current_account(self) -> AccountItem | None:
+        if 0 <= self.current_idx < len(self.accounts):
+            return self.accounts[self.current_idx]
+        return None
+
+
 pending_vps_archives: dict[int, PendingVpsArchive] = {}
+active_sessions: dict[int, PurchaseSession] = {}
 
 
 # =====================================================================
@@ -377,6 +429,160 @@ async def finalize_album_collect(group_id: str, chat_id: int, prompt_msg: Messag
     await run_uniqueness_job(raw_images, copies, chat_id, prompt_msg)
 
 
+# =====================================================================
+# --- РАНДОМНЫЙ ОТПЕЧАТОК ПК И ПАРСИНГ АРХИВА TDATA ---
+# =====================================================================
+DESKTOP_PROFILES = [
+    ("Legion-9i-4781", "Ubuntu 24.04.1 LTS (6.8.0-49)", "5.8.3 x64", "en-US", "UTC-04:00", "1366x768"),
+    ("ROG-Zephyrus-G16", "Windows 11 Pro (23H2)", "5.9.1 x64", "en-US", "UTC+02:00", "1920x1080"),
+    ("ThinkPad-X1-C12", "Fedora Workstation 40", "5.8.5 x64", "de-DE", "UTC+01:00", "1920x1200"),
+    ("Predator-Helios-18", "Windows 11 Home (24H2)", "5.10.2 x64", "en-GB", "UTC+00:00", "2560x1600"),
+    ("MacBook-Pro-M3", "macOS Sonoma 14.6.1", "5.7.4 arm64", "en-US", "UTC-05:00", "1728x1117"),
+    ("OMEN-Transcend-14", "Ubuntu 22.04.4 LTS (5.15.0)", "5.6.8 x64", "pl-PL", "UTC+01:00", "1600x900"),
+]
+
+
+def generate_pc_fingerprint(seed_key: str) -> str:
+    h = hashlib.sha256(f"{seed_key}:{uuid.uuid4().hex}".encode("utf-8")).hexdigest()[:12]
+    host, os_ver, td_ver, lang, tz, res = random.choice(DESKTOP_PROFILES)
+    return f"{h} | {host} | {os_ver} | {td_ver} | {lang} | {tz} | {res}"
+
+
+def extract_tdata_accounts_from_zip(zip_bytes: bytes, archive_name: str) -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            for info in zf.infolist():
+                parts = [p for p in Path(info.filename).parts if p and p != "__MACOSX"]
+                if not parts:
+                    continue
+                lower_parts = [p.lower() for p in parts]
+                if "tdata" in lower_parts:
+                    idx = lower_parts.index("tdata")
+                    acc_name = parts[idx - 1] if idx > 0 else Path(archive_name).stem
+                elif any(p.startswith("key_data") for p in lower_parts):
+                    acc_name = parts[-2] if len(parts) >= 2 else Path(archive_name).stem
+                else:
+                    continue
+
+                if acc_name and acc_name not in seen:
+                    seen.add(acc_name)
+                    names.append(acc_name)
+    except Exception:
+        pass
+
+    if not names:
+        base_stem = Path(archive_name).stem or "tdata_acc"
+        names = [f"{base_stem}_1"]
+
+    return names
+
+
+def build_card_slot(raw_card_text: str, card_num: int) -> CardSlot:
+    digits = re.findall(r"\d", raw_card_text)
+    last4 = "".join(digits[-4:]) if len(digits) >= 4 else "".join(digits) or "0000"
+    return CardSlot(
+        card_id=f"card_{card_num}",
+        label=f"•••• {last4}",
+        used_count=0,
+        max_count=MAX_ACCOUNTS_PER_CARD,
+    )
+
+
+def session_keyboard(sess: PurchaseSession) -> InlineKeyboardMarkup:
+    if sess.stopped or sess.current_account is None:
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🆕 Новый архив", callback_data="td:new_batch")]
+            ]
+        )
+
+    if sess.waiting_for_card:
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="⏭ Пропустить акк", callback_data="td:skip"),
+                    InlineKeyboardButton(text="⏹ Стоп", callback_data="td:stop"),
+                ]
+            ]
+        )
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="💳 Купить премку", callback_data="td:push_hint"),
+                InlineKeyboardButton(text="🔄 Куплена / Далее", callback_data="td:bought_next"),
+            ],
+            [
+                InlineKeyboardButton(text="⚠️ Ошибка", callback_data="td:error"),
+                InlineKeyboardButton(text="⏭ Пропустить", callback_data="td:skip"),
+            ],
+            [
+                InlineKeyboardButton(text="⏹ Стоп", callback_data="td:stop"),
+            ],
+        ]
+    )
+
+
+def render_session_text(sess: PurchaseSession) -> str:
+    total = len(sess.accounts)
+    base_name = Path(sess.archive_name).stem
+    card_line = sess.active_card.formatted() if sess.active_card else f"не задана (0/{MAX_ACCOUNTS_PER_CARD})"
+
+    lines = [
+        f"📦 <b>Архив tdata:</b> <code>{base_name}</code> ({min(sess.current_idx + 1, total)}/{total})",
+        f"📊 <b>Прогресс:</b> ✅ <code>{sess.ok_count}</code> | ⚠️ <code>{sess.fail_count}</code>",
+        f"💳 <b>Карта:</b> <code>{card_line}</code>",
+        f"🌐 <b>Прокси:</b> <code>{sess.proxy_raw}</code>",
+    ]
+    if sess.job_id:
+        lines.append(f"⚙️ <b>VPS Job:</b> <code>{sess.job_id}</code>")
+    if sess.vps_note:
+        lines.append(f"ℹ️ <b>VPS:</b> <code>{sess.vps_note}</code>")
+
+    if sess.stopped:
+        lines.append("\n⏹ <b>Статус:</b> <code>stopped</code> — очередь остановлена.")
+        return "\n".join(lines)
+
+    acc = sess.current_account
+    if acc is None:
+        lines.append("\n🏁 <b>Статус:</b> <code>completed</code> — все аккаунты в очереди обработаны!")
+        return "\n".join(lines)
+
+    lines.extend([
+        f"\n👤 <b>Аккаунт:</b> <code>{acc.name}</code> (#{acc.index + 1})",
+        f"🖥 <b>Отпечаток:</b> <code>{acc.fingerprint}</code>",
+    ])
+
+    if sess.waiting_for_card:
+        lines.extend([
+            "\n💳 <b>Статус:</b> <code>waiting_card</code>",
+            f"➡️ Лимит текущей карты исчерпан (<code>{MAX_ACCOUNTS_PER_CARD}/{MAX_ACCOUNTS_PER_CARD}</code>). Отправь данные новой карты для следующих аккаунтов (сообщение удалится сразу):",
+        ])
+    else:
+        lines.extend([
+            f"\n📌 <b>Статус:</b> <code>{acc.status}</code>",
+            "➡️ Подтверди пуш в банке и нажми <b>«Куплена / Далее»</b> — запишу премку и перейду на следующий аккаунт.",
+        ])
+
+    return "\n".join(lines)
+
+
+async def refresh_session_message(sess: PurchaseSession) -> None:
+    try:
+        await bot.edit_message_text(
+            chat_id=sess.chat_id,
+            message_id=sess.msg_id,
+            text=render_session_text(sess),
+            parse_mode="HTML",
+            reply_markup=session_keyboard(sess),
+        )
+    except Exception:
+        pass
+
+
 def cancel_proxy_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -391,7 +597,7 @@ def cancel_proxy_keyboard() -> InlineKeyboardMarkup:
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
     await message.answer(
-        "Кинь <code>.zip</code> с аккаунтами/сессиями — запрошу прокси и отправлю пачку на VPS-воркер.\n"
+        "Кинь <code>.zip</code> с <code>tdata</code> — запрошу прокси и карту (1 карта на 3 аккаунта), запущу воркер и проведу по аккаунтам.\n"
         "Также работают уникализация фото/альбомов и замена гомоглифов в списке имён.",
         parse_mode="HTML",
     )
@@ -404,7 +610,7 @@ async def on_zip_document(message: Message):
         return
 
     chat_id = message.chat.id
-    status_msg = await message.reply("📦 Скачиваю архив для отправки на VPS...")
+    status_msg = await message.reply("📦 Скачиваю архив с tdata...")
 
     try:
         buf = io.BytesIO()
@@ -462,6 +668,7 @@ async def on_text(message: Message):
     if not raw_text:
         return
 
+    # 1. Ввод прокси для свежего архива
     if chat_id in pending_vps_archives:
         pending = pending_vps_archives.pop(chat_id)
         try:
@@ -500,11 +707,25 @@ async def on_text(message: Message):
             )
             return
 
-        await bot.edit_message_text(
+        acc_names = extract_tdata_accounts_from_zip(pending.zip_bytes, pending.archive_name)
+        accounts = [
+            AccountItem(
+                index=idx,
+                name=name,
+                fingerprint=generate_pc_fingerprint(f"{pending.archive_name}:{name}:{idx}"),
+                status="waiting_card_or_push",
+            )
+            for idx, name in enumerate(acc_names)
+        ]
+
+        sess = PurchaseSession(
             chat_id=chat_id,
-            message_id=pending.status_msg_id,
-            text=f"🚀 Отправляю <code>{pending.archive_name}</code> на VPS...",
-            parse_mode="HTML",
+            msg_id=pending.status_msg_id,
+            archive_name=pending.archive_name,
+            proxy_raw=raw_text,
+            accounts=accounts,
+            current_idx=0,
+            waiting_for_card=True,
         )
 
         try:
@@ -515,25 +736,41 @@ async def on_text(message: Message):
                 proxy=raw_text,
                 ping_bot=True,
             )
-            await bot.edit_message_text(
-                chat_id=chat_id,
-                message_id=pending.status_msg_id,
-                text=(
-                    f"✅ <b>Задача поставлена на VPS!</b>\n"
-                    f"📦 Архив: <code>{pending.archive_name}</code>\n"
-                    f"🆔 Job ID: <code>{res['job_id']}</code> | В очереди: <code>{res['queued']}</code>"
-                ),
-                parse_mode="HTML",
-            )
+            sess.job_id = res.get("job_id")
+            sess.vps_note = f"queued (#{res.get('queued', 0)})"
         except Exception as exc:
-            await bot.edit_message_text(
-                chat_id=chat_id,
-                message_id=pending.status_msg_id,
-                text=f"❌ <b>Ошибка отправки на VPS:</b> <code>{exc}</code>",
-                parse_mode="HTML",
-            )
+            sess.vps_note = f"warn: {exc}"
+
+        active_sessions[chat_id] = sess
+
+        await bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=sess.msg_id,
+            text=(
+                f"{render_session_text(sess)}\n\n"
+                f"💳 <b>Введи карту</b> (номер/данные карты для оплаты — сообщение удалится сразу, лимит {MAX_ACCOUNTS_PER_CARD} акка на карту):"
+            ),
+            parse_mode="HTML",
+            reply_markup=session_keyboard(sess),
+        )
         return
 
+    # 2. Ввод карты для активной сессии покупки
+    sess = active_sessions.get(chat_id)
+    if sess and not sess.stopped and sess.waiting_for_card and sess.current_account is not None:
+        try:
+            await message.delete()
+        except Exception:
+            pass
+
+        sess.card_counter += 1
+        sess.active_card = build_card_slot(raw_text, sess.card_counter)
+        sess.waiting_for_card = False
+        sess.current_account.status = "waiting_card_or_push"
+        await refresh_session_message(sess)
+        return
+
+    # 3. Обычный текст — замена гомоглифов в списке имён
     await message.reply(process_names_list(raw_text))
 
 
@@ -546,6 +783,131 @@ async def cb_cancel_proxy(callback: CallbackQuery):
     except Exception:
         pass
     await callback.answer()
+
+
+@dp.callback_query(F.data == "td:new_batch")
+async def cb_new_batch(callback: CallbackQuery):
+    chat_id = callback.message.chat.id if callback.message else callback.from_user.id
+    active_sessions.pop(chat_id, None)
+    try:
+        await callback.message.edit_text("📦 Кинь новый <code>.zip</code> с <code>tdata</code>.", parse_mode="HTML")
+    except Exception:
+        pass
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "td:push_hint")
+async def cb_push_hint(callback: CallbackQuery):
+    chat_id = callback.message.chat.id if callback.message else callback.from_user.id
+    sess = active_sessions.get(chat_id)
+    if not sess or sess.stopped or sess.current_account is None:
+        await callback.answer("Активная очередь не найдена.", show_alert=False)
+        return
+
+    sess.current_account.status = "waiting_push_confirm"
+    await refresh_session_message(sess)
+    await callback.answer("Подтверди пуш в банке и нажми «Куплена / Далее».", show_alert=False)
+
+
+@dp.callback_query(F.data == "td:bought_next")
+async def cb_bought_next(callback: CallbackQuery):
+    chat_id = callback.message.chat.id if callback.message else callback.from_user.id
+    sess = active_sessions.get(chat_id)
+    if not sess or sess.stopped or sess.current_account is None or sess.waiting_for_card:
+        await callback.answer("Сначала задай карту или проверь статус очереди.", show_alert=False)
+        return
+
+    acc = sess.current_account
+    acc.status = "bought"
+    sess.ok_count += 1
+    if sess.active_card:
+        sess.active_card.used_count += 1
+
+    # Переводим очередь на следующий аккаунт
+    sess.current_idx += 1
+
+    if sess.current_account is None:
+        await refresh_session_message(sess)
+        await callback.answer(f"Купили премку на {acc.name}! Очередь завершена.", show_alert=False)
+        return
+
+    # Проверяем лимит 1 карта = 3 аккаунта
+    if sess.active_card and sess.active_card.is_full:
+        sess.waiting_for_card = True
+        await refresh_session_message(sess)
+        await callback.answer(
+            f"Купили премку на {acc.name}! Карта {sess.active_card.card_id} отработала 3/3 — введи новую карту.",
+            show_alert=True,
+        )
+        return
+
+    sess.current_account.status = "waiting_card_or_push"
+    sess.current_account.fingerprint = generate_pc_fingerprint(
+        f"{sess.archive_name}:{sess.current_account.name}:{sess.current_idx}"
+    )
+    await refresh_session_message(sess)
+    await callback.answer(
+        f"Купили премку на {acc.name}! Погнали дальше -> {sess.current_account.name}.",
+        show_alert=False,
+    )
+
+
+@dp.callback_query(F.data == "td:error")
+async def cb_error(callback: CallbackQuery):
+    chat_id = callback.message.chat.id if callback.message else callback.from_user.id
+    sess = active_sessions.get(chat_id)
+    if not sess or sess.stopped or sess.current_account is None:
+        await callback.answer("Нет активного аккаунта.", show_alert=False)
+        return
+
+    acc = sess.current_account
+    acc.status = "error"
+    sess.fail_count += 1
+    sess.current_idx += 1
+
+    if sess.current_account is not None and not sess.waiting_for_card:
+        sess.current_account.status = "waiting_card_or_push"
+        sess.current_account.fingerprint = generate_pc_fingerprint(
+            f"{sess.archive_name}:{sess.current_account.name}:{sess.current_idx}"
+        )
+
+    await refresh_session_message(sess)
+    await callback.answer(f"Помечено как ошибка ({acc.name}), идём дальше.", show_alert=False)
+
+
+@dp.callback_query(F.data == "td:skip")
+async def cb_skip(callback: CallbackQuery):
+    chat_id = callback.message.chat.id if callback.message else callback.from_user.id
+    sess = active_sessions.get(chat_id)
+    if not sess or sess.stopped or sess.current_account is None:
+        await callback.answer("Нет активного аккаунта.", show_alert=False)
+        return
+
+    acc = sess.current_account
+    acc.status = "skipped"
+    sess.current_idx += 1
+
+    if sess.current_account is not None and not sess.waiting_for_card:
+        sess.current_account.status = "waiting_card_or_push"
+        sess.current_account.fingerprint = generate_pc_fingerprint(
+            f"{sess.archive_name}:{sess.current_account.name}:{sess.current_idx}"
+        )
+
+    await refresh_session_message(sess)
+    await callback.answer(f"Пропущен {acc.name}.", show_alert=False)
+
+
+@dp.callback_query(F.data == "td:stop")
+async def cb_stop(callback: CallbackQuery):
+    chat_id = callback.message.chat.id if callback.message else callback.from_user.id
+    sess = active_sessions.get(chat_id)
+    if not sess:
+        await callback.answer("Очередь не запущена.", show_alert=False)
+        return
+
+    sess.stopped = True
+    await refresh_session_message(sess)
+    await callback.answer("Очередь остановлена.", show_alert=False)
 
 
 async def main():
