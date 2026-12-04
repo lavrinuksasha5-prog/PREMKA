@@ -1,4 +1,5 @@
 import os
+from typing import Any
 import httpx
 
 
@@ -47,6 +48,34 @@ async def send_archive_to_vps(
             f"{url}/jobs",
             data=data,
             files=files,
+            headers={"X-Worker-Token": token},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def open_tdata_on_vps(
+    job_id: str,
+    index: int,
+    proxy: str,
+    fingerprint: str | None = None,
+    card_info: str | None = None,
+) -> dict[str, Any]:
+    url, token = _get_worker_config()
+    payload: dict[str, Any] = {
+        "job_id": job_id,
+        "index": index,
+        "proxy": proxy,
+    }
+    if fingerprint:
+        payload["fingerprint"] = {"raw": fingerprint}
+    if card_info:
+        payload["card_info"] = card_info
+
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        resp = await client.post(
+            f"{url}/open-tdata",
+            json=payload,
             headers={"X-Worker-Token": token},
         )
         resp.raise_for_status()
