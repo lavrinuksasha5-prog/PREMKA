@@ -2,7 +2,7 @@ import os
 import httpx
 
 
-def get_worker_config() -> tuple[str, str]:
+def _get_worker_config() -> tuple[str, str]:
     url = os.getenv("WORKER_URL", "").strip().rstrip("/")
     token = os.getenv("WORKER_TOKEN", "").strip()
     if not url or not token:
@@ -11,7 +11,7 @@ def get_worker_config() -> tuple[str, str]:
 
 
 async def ping_worker() -> dict:
-    url, token = get_worker_config()
+    url, token = _get_worker_config()
     async with httpx.AsyncClient(timeout=10.0) as client:
         resp = await client.get(
             f"{url}/health",
@@ -21,17 +21,19 @@ async def ping_worker() -> dict:
         return resp.json()
 
 
-async def send_batch_to_vps(
+async def send_archive_to_vps(
     zip_bytes: bytes,
     filename: str,
     chat_id: int,
-    callback_url: str | None = None,
+    proxy: str,
+    ping_bot: bool = True,
 ) -> dict:
-    url, token = get_worker_config()
-    data = {"chat_id": str(chat_id)}
-    if callback_url:
-        data["callback_url"] = callback_url
-
+    url, token = _get_worker_config()
+    data = {
+        "chat_id": str(chat_id),
+        "proxy": proxy,
+        "ping_bot": "true" if ping_bot else "false",
+    }
     files = {"archive": (filename, zip_bytes, "application/zip")}
     async with httpx.AsyncClient(timeout=60.0) as client:
         resp = await client.post(
@@ -42,3 +44,7 @@ async def send_batch_to_vps(
         )
         resp.raise_for_status()
         return resp.json()
+
+
+# Совместимость со старым именем вызова
+send_batch_to_vps = send_archive_to_vps
